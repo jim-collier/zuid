@@ -1901,10 +1901,10 @@ fStage_Go(){
 	while IFS= read -r pkgDir; do
 		if [[ -z "${pkgDir}" ]]; then continue; fi
 		pkgCount=$((pkgCount + 1))
-		grep -qF 'goleak.VerifyTestMain(' "${pkgDir}"/*_test.go || noLeakCheck+=" ${pkgDir#"${goDir}/"}"
+		grep -qE 'goleak\.VerifyTestMain\(|leakcheck\.Main\(' "${pkgDir}"/*_test.go || noLeakCheck+=" ${pkgDir#"${goDir}/"}"
 	done < <(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}' ./...)
 	if ((pkgCount == 0)); then fTestFail "go list found no Go package with tests."; fi
-	if [[ -n "${noLeakCheck}" ]]; then fTestFail "no goleak.VerifyTestMain in the tests of:${noLeakCheck}"; fi
+	if [[ -n "${noLeakCheck}" ]]; then fTestFail "no goleak.VerifyTestMain or leakcheck.Main in the tests of:${noLeakCheck}"; fi
 	fTestPass
 
 	## The race detector is the only thing defending the documented promise that
@@ -1947,9 +1947,10 @@ fStage_Go_Checks(){
 
 	cd "${goDir}" || fThrowError "Missing the Go tree: '${goDir}'."  "${FUNCNAME[0]}"
 
-	## What a user of the module builds, so not goleak, which only the tests use.
-	local -a thirdParty=()
-	mapfile -t thirdParty < <(go list -deps -f '{{with .Module}}{{if not .Main}}{{$.ImportPath}}{{end}}{{end}}' ./... | sort -u)
+	## What a user of the module builds. The kit under internal/kit is only for the tests, so it and goleak stay out.
+	local -a ownPkgs=() thirdParty=()
+	mapfile -t ownPkgs < <(go list ./... | grep -vE '/internal/kit(/|$)' || true)
+	mapfile -t thirdParty < <(go list -deps -f '{{with .Module}}{{if not .Main}}{{$.ImportPath}}{{end}}{{end}}' "${ownPkgs[@]}" | sort -u)
 
 	fId de54f "go vet passes"
 	go vet ./... || fTestFail "go vet found something in the module."
