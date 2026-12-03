@@ -64,6 +64,16 @@ flameReport="${repoRoot}/cicd/utility/flame-report.py"
 # shellcheck source=cicd/utility/include/safe-rm.bash
 source "${repoRoot}/cicd/utility/include/safe-rm.bash"
 trap '[[ -z "${safeRmRunDir}" ]] || fSafeRm "${safeRmRunDir}"' EXIT
+## fMemCap, for the lifted container helpers. Each case sets its own cap, and
+## the script's own runs here stay out of a scope, but for the case that
+## wants one.
+# shellcheck source=cicd/utility/include/mem-cap.bash
+source "${repoRoot}/cicd/utility/include/mem-cap.bash"
+unset CICD_MEM_CAP
+export ZUID_MEM_SCOPE="pipeline-test"
+## What fMemCap makes of no CICD_MEM_CAP here: a third of the RAM, 4g to 32g.
+memDefault="$(awk '/^MemTotal:/ { g = int($2 / 3 / 1048576); if (g > 32) g = 32; if (g < 4) g = 4; print g "g" }' /proc/meminfo 2>/dev/null || true)"
+memDefault="${memDefault:-4g}"
 fRunDir_Sub zuid pipeline-test || fDie "no run folder"
 work="${safeRmRunDir}"
 ## The guard refuses a path that isn't there.
@@ -123,6 +133,59 @@ out="$(env -u ZUID_CICD_QUIET ZUID_IN_CONTAINER=1 bash "${cicd}" --container 2>&
 if ((rc != 0)) && [[ "${out}" == *"Already in the container"* ]]
 	then fPass
 	else fFail "exited ${rc} and said '${out:0:120}'"
+fi
+
+## A bad cap is refused before the run makes its folder or starts anything,
+## and never read as arithmetic.
+fId df2ts "a bad CICD_MEM_CAP is refused before the run"
+memRuns="${work}/mem-runs"
+mkdir -p "${memRuns}"
+# shellcheck disable=2016  ## The value is meant to stay as written.
+out="$(env -u ZUID_CICD_QUIET HOST_TEMP="${memRuns}" CICD_MEM_CAP='x[$(touch '"${work}"'/mem-ran-cicd)]' bash "${cicd}" --list 2>&1 < /dev/null)" && rc=0 || rc=$?
+if ((rc != 0)) && [[ "${out}" == *"CICD_MEM_CAP 'x["*"isn't a size like 24g, or none"* ]] && [[ ! -e "${work}/mem-ran-cicd" && -z "$(ls -A "${memRuns}")" ]]
+	then fPass
+	else fFail "exited ${rc}, left '$(ls -A "${memRuns}")', said '${out:0:160}'"
+fi
+
+## The run goes into a capped user scope once, under choom 1000, where user
+## systemd answers, and runs as before where it doesn't. Stand-ins log what
+## they were asked and run the rest. The refused flag stops it short of a run.
+fId df2tt "the run on this machine goes into a capped scope"
+memBin="${work}/mem-bin"
+mkdir -p "${memBin}"
+cat > "${memBin}/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemd-run %s\n' "$*" >> "${MEM_LOG}"
+[[ "$*" != "--user --scope --quiet true" ]] || exit "${MEM_SCOPE_RC:-0}"
+while (($#)); do case "$1" in -p) shift 2 ;; --*) shift ;; *) break ;; esac; done
+exec "$@"
+STUB
+cat > "${memBin}/choom" <<'STUB'
+#!/usr/bin/env bash
+printf 'choom %s\n' "$*" >> "${MEM_LOG}"
+shift 3
+exec "$@"
+STUB
+chmod +x "${memBin}/systemd-run" "${memBin}/choom"
+fMemScopeRun(){  ## log, args...
+	local -r memLog="$1"; shift
+	: > "${memLog}"
+	env -u ZUID_CICD_QUIET -u ZUID_MEM_SCOPE PATH="${memBin}:${PATH}" MEM_LOG="${memLog}" "$@" bash "${cicd}" --bogus 2>&1 < /dev/null
+}
+scopeBad=""
+out="$(fMemScopeRun "${work}/mem-scope" CICD_MEM_CAP=7g)" && rc=0 || rc=$?
+want="systemd-run --user --scope --quiet true"$'\n'"systemd-run --user --scope --quiet -p MemoryMax=7G -p MemorySwapMax=0 -p OOMPolicy=continue choom -n 1000 -- bash ${cicd} --bogus"$'\n'"choom -n 1000 -- bash ${cicd} --bogus"
+[[ "$(cat "${work}/mem-scope")" == "${want}" ]] || scopeBad+=" 7g asked '$(tr '\n' '|' < "${work}/mem-scope")';"
+((rc != 0)) && [[ "${out}" == *"'--bogus'"* ]] || scopeBad+=" 7g exited ${rc} and said '${out:0:120}';"
+out="$(fMemScopeRun "${work}/mem-scope" CICD_MEM_CAP=none)" && rc=0 || rc=$?
+[[ ! -s "${work}/mem-scope" ]] || scopeBad+=" none asked '$(tr '\n' '|' < "${work}/mem-scope")';"
+((rc != 0)) && [[ "${out}" == *"'--bogus'"* ]] || scopeBad+=" none exited ${rc};"
+out="$(fMemScopeRun "${work}/mem-scope" CICD_MEM_CAP=7g MEM_SCOPE_RC=1)" && rc=0 || rc=$?
+[[ "$(cat "${work}/mem-scope")" == "systemd-run --user --scope --quiet true" ]] || scopeBad+=" no user systemd asked '$(tr '\n' '|' < "${work}/mem-scope")';"
+((rc != 0)) && [[ "${out}" == *"'--bogus'"* ]] || scopeBad+=" no user systemd exited ${rc};"
+if [[ -z "${scopeBad}" ]]
+	then fPass
+	else fFail "${scopeBad}"
 fi
 
 
@@ -386,7 +449,7 @@ fi
 fId ddhnc "repo root through a symlink"
 mkdir -p "${work}/linked/real/cicd/utility/include"
 cp "${cicd}" "${work}/linked/real/cicd/"
-cp "${cicd%/cicd.bash}/utility/include/safe-rm.bash" "${work}/linked/real/cicd/utility/include/"
+cp "${cicd%/cicd.bash}/utility/include/safe-rm.bash" "${cicd%/cicd.bash}/utility/include/mem-cap.bash" "${work}/linked/real/cicd/utility/include/"
 ln -s real "${work}/linked/link"
 out="$(cd "${work}/linked" && env -u ZUID_CICD_QUIET bash link/cicd/cicd.bash -q --no-backup --no-dogfood 2>&1 < /dev/null)" && rc=0 || rc=$?
 if ((rc != 0)) && [[ "${out}" == *"Not a git repo: '$(cd "${work}/linked/real" && pwd -P)'"* ]]
@@ -612,6 +675,41 @@ if grep -qF 'then fStage_Container; fi' <<< "${imageBranch}" && grep -qE '^[[:sp
 	else fFail "the container run doesn't hand the bash 3.2 cases back to this machine"
 fi
 
+## Every container a script here starts takes the memory cap: memCapArgs on
+## the line, or runArgs from fContainer_RunArgs or with memCapArgs added in
+## the same function.
+fId df2tv "every docker run takes the memory cap"
+capBad=""
+capRuns=0
+for capFile in "${cicd}" "${cicd%/cicd.bash}"/utility/*.bash; do
+	[[ "${capFile}" != */pipeline-test.bash ]] || continue
+	while IFS= read -r capLine; do
+		case "${capLine}" in
+			ok\ *)  capRuns=$((capRuns + 1)) ;;
+			bad\ *) capRuns=$((capRuns + 1)); capBad+=" ${capFile##*/}:${capLine#bad };" ;;
+		esac
+	done < <(awk '
+		function flush(   i, h) {
+			for (i = 1; i <= n; i++) {
+				h = hitLine[i]
+				if (h ~ /memCapArgs/ || (h ~ /runArgs/ && (body ~ /fContainer_RunArgs runArgs/ || body ~ /memCapArgs/))) print "ok " hitAt[i]
+				else print "bad " hitAt[i]
+			}
+			n = 0; body = ""
+		}
+		/^[A-Za-z_][A-Za-z0-9_]*\(\)\{/ { flush() }
+		{ body = body "\n" $0 }
+		$0 !~ /^[[:space:]]*#/ && /(docker|podman|"[$][{](containerEngine|_dockerEngine)[}]") (run|create) / { hitAt[++n] = FNR; hitLine[n] = $0 }
+		/^}/ { flush() }
+		END { flush() }
+	' "${capFile}")
+done
+## cicd.bash's three and the bash 3.2 cases' three.
+if [[ -z "${capBad}" ]] && ((capRuns >= 6))
+	then fPass
+	else fFail "${capRuns} found,${capBad:- none without it}"
+fi
+
 fId de5cq "--help on --leakcheck"
 out="$(bash "${cicd}" --help 2>&1)" && rc=0 || rc=$?
 if ((rc == 0)) && [[ "${out}" == *"--leakcheck       Add the slow leak checks"* ]] && [[ "${out}" == *"every stage but --publish."* ]] && [[ "${out}" == *"--no-leakcheck    Leave"* ]]
@@ -786,6 +884,7 @@ fContainerIn(){  ## repo dir, engine log, run exit code
 		export ZUID_DOCKER="${work}/engine" ENGINE_LOG="$2" ENGINE_RUN_RC="$3" TZ="ABC7"
 		## The pre-push hook sets it, and the run lines below want it only when asked.
 		unset ZIG_LOCAL_CACHE_DIR
+		if [[ -n "${memCapIn+set}" ]]; then export CICD_MEM_CAP="${memCapIn}"; fi
 		if [[ -n "${zigCache:-}" ]]; then export ZIG_LOCAL_CACHE_DIR="${zigCache}"; fi
 		ENGINE_NEW="zuid-cicd:$(git hash-object "${repoRoot}/cicd/container/Dockerfile" | cut -c1-12)"
 		ENGINE_NEW_CODEQL="zuid-codeql:$(git hash-object "${repoRoot}/cicd/container/codeql/Dockerfile" | cut -c1-12)-${ENGINE_NEW#*:}"
@@ -814,6 +913,7 @@ out="$(fContainerIn "${worktreeMain}" "${work}/engine-main" 0)" && rc=0 || rc=$?
 log="$(cat "${work}/engine-main")"
 wantRun="run --rm --init --user $(id -u):$(id -g) -v ${mainReal}:${mainReal} -v zuid-cicd-cache:/cache -v zuid-zig-cache:/zig-cache"
 wantRun+=" --name zuid-20261019-101112-container --label dev.project=zuid --label dev.run=20261019-101112 --cpus 3 --cpu-shares 256 -e ZUID_JOBS=3 -e ZUID_JOBS_CAP=3"
+wantRun+=" --memory ${memDefault} --memory-swap ${memDefault} --oom-score-adj 1000"
 wantRun+=" -e ZUID_IN_CONTAINER=1 -e USER=${USER:-builder} -e ZUID_RUN_STAMP=20261019-101112 -e ZUID_STEP_FIRST=2 -e ZUID_STEP_TOTAL=30 -e ZUID_STEP_UTC_OFFSET=-25200"
 wantRun+=" -w ${mainReal} ${newTag} ionice -c 3 nice -n 19 bash ${mainReal}/cicd/cicd.bash -q --no-sync --no-backup --no-dogfood --only go --quick --package --no-leakcheck"
 if ((rc == 0)) && grep -qxF -- "${wantRun}" <<< "${log}" && ! grep -q '^build ' <<< "${log}"
@@ -826,6 +926,37 @@ out="$(fContainerIn "${worktreeDir}" "${work}/engine-wt" 0)" && rc=0 || rc=$?
 if ((rc == 0)) && grep -q -- "^run .* -v ${mainReal}/.git:${mainReal}/.git " "${work}/engine-wt"
 	then fPass
 	else fFail "exited ${rc}, asked: $(grep '^run ' "${work}/engine-wt" || true)"
+fi
+
+## A runaway step dies alone: the cap with as much swap, so none, and first in
+## line for the OOM killer. CICD_MEM_CAP moves it, or takes it off.
+fId df2tp "CICD_MEM_CAP 7g on the container run"
+: > "${work}/engine-mem"
+out="$(memCapIn=7g fContainerIn "${worktreeMain}" "${work}/engine-mem" 0)" && rc=0 || rc=$?
+log="$(grep '^run ' "${work}/engine-mem" || true)"
+if ((rc == 0)) && grep -q -- "^run .* -e ZUID_JOBS_CAP=3 --memory 7g --memory-swap 7g --oom-score-adj 1000 -e ZUID_IN_CONTAINER=1 " <<< "${log}" \
+	&& [[ "$(grep -o -- '--memory ' <<< "${log}" | wc -l)" -eq 1 ]]
+	then fPass
+	else fFail "exited ${rc}, asked: ${log}"
+fi
+
+fId df2tq "CICD_MEM_CAP none on the container run"
+: > "${work}/engine-mem"
+out="$(memCapIn=none fContainerIn "${worktreeMain}" "${work}/engine-mem" 0)" && rc=0 || rc=$?
+log="$(grep '^run ' "${work}/engine-mem" || true)"
+if ((rc == 0)) && [[ -n "${log}" ]] && ! grep -qE -- '--memory|--oom-score-adj' <<< "${log}"
+	then fPass
+	else fFail "exited ${rc}, asked: ${log}"
+fi
+
+## Matched, never read as arithmetic, so the subscript can't run.
+fId df2tr "a bad CICD_MEM_CAP starts no container"
+: > "${work}/engine-mem"
+# shellcheck disable=2016  ## The value is meant to stay as written.
+out="$(memCapIn='x[$(touch '"${work}"'/mem-ran)]' fContainerIn "${worktreeMain}" "${work}/engine-mem" 0)" && rc=0 || rc=$?
+if ((rc != 0)) && [[ "${out}" == *"isn't a size like 24g, or none"* ]] && ! grep -q '^run ' "${work}/engine-mem" && [[ ! -e "${work}/mem-ran" ]]
+	then fPass
+	else fFail "exited ${rc}, said '${out}', asked: $(grep '^run ' "${work}/engine-mem" || true)"
 fi
 
 fId ddrj3 "container failure fails the stage"
@@ -2074,7 +2205,7 @@ grep -qxF "image ls zuid-cicd --filter label=dev.project=zuid --format {{.Create
 grep -qxF "images -q --filter dangling=true --filter label=dev.project=zuid" <<< "${log}" || tidyBad+=" dangling not by label;"
 grep -qxF "builder prune -f --filter until=168h" <<< "${log}" || tidyBad+=" no builder prune;"
 tidyRoot="$(cd "${worktreeMain}" && pwd -P)"
-grep -q -- "^run --rm --init .* -v ${tidyRoot}:${tidyRoot}:ro -v zuid-cicd-cache:/cache --name zuid-20261019-101112-cache-cap --label dev.project=zuid --label dev.run=20261019-101112 --cpus 1 --cpu-shares 256 ${newTag} ionice -c 3 nice -n 19 sh -c" <<< "${log}" \
+grep -q -- "^run --rm --init .* -v ${tidyRoot}:${tidyRoot}:ro -v zuid-cicd-cache:/cache --name zuid-20261019-101112-cache-cap --label dev.project=zuid --label dev.run=20261019-101112 --cpus 1 --cpu-shares 256 --memory ${memDefault} --memory-swap ${memDefault} --oom-score-adj 1000 ${newTag} ionice -c 3 nice -n 19 sh -c" <<< "${log}" \
 	&& grep -q -- " sh 2097152 ${tidyRoot}$" <<< "${log}" || tidyBad+=" no capped volume check;"
 # shellcheck disable=2016  ## The script's own text.
 grep -qF 'bash "$2/cicd/utility/gomod-prune.bash" "$(go env GOMODCACHE)" "$2/go/go.sum"' <<< "${log}" || tidyBad+=" no Go module prune;"
@@ -3226,7 +3357,7 @@ fi
 fId dee5j "no bare mktemp in the scripts"
 mkBad=""
 # shellcheck disable=2031  ## repoRoot is the harness's own.
-for mkFile in cicd/cicd.bash install.bash cicd/utility/include/safe-rm.bash cicd/utility/git-hooks/pre-push \
+for mkFile in cicd/cicd.bash install.bash cicd/utility/include/safe-rm.bash cicd/utility/include/mem-cap.bash cicd/utility/git-hooks/pre-push \
 	cicd/utility/{installer-test,cli-test,pipeline-test,package,c-checks,box-run,box-release-test,gomod-prune}.bash; do
 	[[ -f "${repoRoot}/${mkFile}" ]] || { mkBad+=" no ${mkFile};"; continue; }
 	while IFS= read -r mkLine; do
@@ -3377,7 +3508,7 @@ fId dee46 "two runs, one killed partway, leave nothing behind"
 pileRoot="${work}/pile"
 mkdir -p "${pileRoot}/tree/cicd/utility/include" "${pileRoot}/tree/testdata" "${pileRoot}/bin" "${pileRoot}/tmp" "${pileRoot}/temp/zuid/20260101-000000_001"
 cp "${cicd}" "${pileRoot}/tree/cicd/"
-cp "${cicd%/cicd.bash}/utility/include/safe-rm.bash" "${pileRoot}/tree/cicd/utility/include/"
+cp "${cicd%/cicd.bash}/utility/include/safe-rm.bash" "${cicd%/cicd.bash}/utility/include/mem-cap.bash" "${pileRoot}/tree/cicd/utility/include/"
 cp "${cicd%/cicd.bash}/utility/test-ids.py" "${pileRoot}/tree/cicd/utility/"
 : > "${pileRoot}/tree/testdata/vectors.tsv"
 git init -q -b main "${pileRoot}/tree"
@@ -3510,7 +3641,7 @@ fId dee2c "recursive removals only inside the guards"
 guardBad=""
 # shellcheck disable=2031  ## Only a subshell much earlier changes it.
 for guardFile in cicd/utility/cli-test.bash cicd/utility/pipeline-test.bash cicd/utility/installer-test.bash \
-	cicd/utility/git-hooks/pre-push cicd/utility/package.bash cicd/utility/include/safe-rm.bash cicd/cicd.bash install.bash install.ps1 \
+	cicd/utility/git-hooks/pre-push cicd/utility/package.bash cicd/utility/include/safe-rm.bash cicd/utility/include/mem-cap.bash cicd/cicd.bash install.bash install.ps1 \
 	cicd/utility/box-run.bash cicd/utility/box-release-test.bash cicd/utility/box-mac-build.bash cicd/utility/gomod-prune.bash \
 	cicd/utility/box-run.ps1 cicd/utility/box-windows-test.ps1; do
 	# shellcheck disable=2031  ## Likewise.
@@ -3887,6 +4018,7 @@ fLine ""
 
 
 ##	History:
+##		- 20261109 JC: CICD_MEM_CAP on the container runs and the scope around the run.
 ##		- 20261025 JC: The box plans and the full --list as Linux, so they hold on a Mac.
 ##		- 20261025 JC: The FreeBSD vendor step against a stand-in signed catalog.
 ##		- 20261025 JC: The pinned Go on its first fetch. cli-test.bash --short, and the arm64 box's short run.

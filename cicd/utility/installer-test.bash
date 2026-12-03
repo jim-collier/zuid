@@ -124,6 +124,10 @@ fAssetName(){  ## tag, platform part
 
 # shellcheck source=cicd/utility/include/safe-rm.bash
 source "${repoRoot}/cicd/utility/include/safe-rm.bash"
+## The bash 3.2 containers take the pipeline's memory cap, memCapArgs.
+# shellcheck source=cicd/utility/include/mem-cap.bash
+source "${repoRoot}/cicd/utility/include/mem-cap.bash"
+fMemCap || fDie "CICD_MEM_CAP '${CICD_MEM_CAP:-}' isn't a size like 24g, or none"
 serverPid=""
 fCleanup(){
 	[[ -n "${serverPid}" ]] && kill "${serverPid}" 2>/dev/null
@@ -1294,7 +1298,7 @@ fCase_Bash32(){
 	fi
 	home="$(fNewHome "bash32")"
 	if [[ -z "${skipWhy}" ]]; then
-		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 -e HOME=/home -v "${home}:/home" -v "${bashCopy}:/install.bash:ro" \
+		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 "${memCapArgs[@]}" -e HOME=/home -v "${home}:/home" -v "${bashCopy}:/install.bash:ro" \
 			bash:3.2 nice -n 19 bash /install.bash --uninstall --target user --yes 2>&1)" || rc=$?
 	fi
 	fId ddybv "bash 3.2: uninstall runs"
@@ -1304,7 +1308,7 @@ fCase_Bash32(){
 	fi
 	rc=0
 	if [[ -z "${skipWhy}" ]]; then
-		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 -v "${bashCopy}:/install.bash:ro" \
+		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 "${memCapArgs[@]}" -v "${bashCopy}:/install.bash:ro" \
 			bash:3.2 nice -n 19 bash -c 'bash <(cat /install.bash) --help' 2>&1)" || rc=$?
 	fi
 	fId ddybw "bash 3.2: --help works from a pipe"
@@ -1318,7 +1322,7 @@ fCase_Bash32(){
 	printf 'x' > "${home}/${userShare}/bin/${PROG}"
 	printf 'x' > "${home}/${userCache}/module-0123456789abcdef.cwasm"
 	if [[ -z "${skipWhy}" ]]; then
-		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 -e HOME=/home -v "${home}:/home" -v "${bashCopy}:/install.bash:ro" \
+		out="$(docker run --rm --network none --cpus 1 --cpu-shares 256 "${memCapArgs[@]}" -e HOME=/home -v "${home}:/home" -v "${bashCopy}:/install.bash:ro" \
 			bash:3.2 nice -n 19 bash /install.bash --uninstall --target user --yes 2>&1)" || rc=$?
 	fi
 	fId defpx "bash 3.2: BusyBox rm removes the install dir and the cache"
@@ -1402,6 +1406,7 @@ fLine ""
 
 
 ##	History:
+##		- 20261109 JC: The bash 3.2 containers take CICD_MEM_CAP's memory cap.
 ##		- 20261026 JC: Uninstall and the module cache. XDG_CACHE_HOME is unset, so it's never the real one.
 ##		- 20261025 JC: The new --version line, and the old one still read as installed.
 ##		- 20261025 JC: Its folder is a run folder, removed through the guard. The installers' and the packager's guards.

@@ -41,6 +41,7 @@
 ##		- 20261025 JC: The Windows release and install.ps1 tested on b29w.
 ##		- 20261025 JC: FreeBSD's packages pinned by version and checked against the repo's signed catalog, not by hash.
 ##		- 20261026 JC: FreeBSD's .pkg, made on its box into dist/.
+##		- 20261109 JC: A memory cap with no swap, CICD_MEM_CAP, on every container and on the run in a user scope.
 
 declare -i doQuietly=0; [[ "${ZUID_CICD_QUIET:-}" == "1" ]] && doQuietly=1
 ## Global, since the exit trap reads it after fMain has gone.
@@ -54,6 +55,9 @@ declare    author="Jim Collier"
 ## fSafeRm and fSafeRm_Under. Every recursive removal goes through them.
 # shellcheck source=cicd/utility/include/safe-rm.bash
 source "$(dirname "${BASH_SOURCE[0]}")/utility/include/safe-rm.bash" || { printf 'cicd.bash: no utility/include/safe-rm.bash beside it.\n' >&2; exit 1; }
+## fMemCap and fMemCap_Scope. Every container and the run itself are capped.
+# shellcheck source=cicd/utility/include/mem-cap.bash
+source "$(dirname "${BASH_SOURCE[0]}")/utility/include/mem-cap.bash" || { printf 'cicd.bash: no utility/include/mem-cap.bash beside it.\n' >&2; exit 1; }
 
 ## gitsby picks the git host account from the repo's path. A plain clone
 ## without it gets plain git and gh.
@@ -410,6 +414,13 @@ fPrint_Help(){
 		The last line of every run, failed or interrupted too, says what it
 		removed, files and docker both, and about what that freed.
 
+		Memory is capped with no swap, so a runaway step dies alone. CICD_MEM_CAP
+		sets the cap, a docker size such as 24g, or none. The default is a third of
+		the RAM, 4g to 32g. Every container gets it, with --oom-score-adj 1000, and
+		the run here gets it in a systemd user scope under choom 1000, where there
+		is one. A step killed at the cap exits 137. Any other value fails the run
+		before it starts.
+
 		--leakcheck is a soak test of each side, clang's cross-file analyzer, and
 		CodeQL. The soaks repeat what a caller does and fail when the heap after
 		round 2N is bigger than after round N by more than a margin: the Go one on
@@ -453,6 +464,12 @@ fMain(){
 	_fMustBeInPath mktemp
 	_fMustBeInPath sed
 	_fMustBeInPath sort
+
+	## The memory cap. A bad CICD_MEM_CAP starts nothing. Then the whole run goes
+	## into a capped scope, once, before it makes its folder. A step killed at the
+	## cap exits 137.
+	fMemCap || fThrowError "CICD_MEM_CAP '${CICD_MEM_CAP:-}' isn't a size like 24g, or none."  "${FUNCNAME[0]}"
+	fMemCap_Scope bash "${BASH_SOURCE[0]}" "$@"
 
 	## Make template constants immutible
 	local -r meName="${meName}"
@@ -1392,6 +1409,10 @@ fContainer_RunArgs(){  ## array to fill, step, jobs
 	runArgs_k4w+=(--init --user "$(id -u):$(id -g)" -v "${repoRoot}:${repoRoot}" -v "${containerVolume}:/cache" -v "${containerZigVolume}:${containerZigCache}")
 	runArgs_k4w+=(--name "${projectName}-${runName}-${2:?}" --label "dev.project=${projectName}" --label "dev.run=${runName}")
 	runArgs_k4w+=(--cpus "${jobs_k4w}" --cpu-shares 256 -e "ZUID_JOBS=${jobs_k4w}" -e "ZUID_JOBS_CAP=${jobs_k4w}")
+	## The memory cap with no swap, first for the OOM killer. A step killed at the
+	## cap exits 137.
+	fMemCap || fThrowError "CICD_MEM_CAP '${CICD_MEM_CAP:-}' isn't a size like 24g, or none."  "${FUNCNAME[0]}"
+	runArgs_k4w+=("${memCapArgs[@]}")
 	local -r gitCommon="$(git -C "${repoRoot}" rev-parse --path-format=absolute --git-common-dir)"
 	if [[ "${gitCommon}" != "${repoRoot}/"* ]]; then runArgs_k4w+=(-v "${gitCommon}:${gitCommon}"); fi
 	## A Zig cache linked off the snapshotted dataset points at nothing inside,
@@ -1478,6 +1499,9 @@ fContainer_VolumeCap(){
 	local -a runArgs=(--init --user "$(id -u):$(id -g)" -v "${repoRoot}:${repoRoot}:ro" -v "${containerVolume}:/cache" --name "${projectName}-${runName}-cache-cap" --label "dev.project=${projectName}" --label "dev.run=${runName}")
 	if ((! keepTemp)); then runArgs=(--rm "${runArgs[@]}"); fi
 	runArgs+=(--cpus 1 --cpu-shares 256)
+	## Part of cleanup, so a bad cap skips it rather than stopping.
+	fMemCap || return 0
+	runArgs+=("${memCapArgs[@]}")
 	# shellcheck disable=2016  ## Expanded inside.
 	out="$("${containerEngine}" run "${runArgs[@]}" "${containerTag}" ionice -c 3 nice -n 19 sh -c '
 		bash "$2/cicd/utility/gomod-prune.bash" "$(go env GOMODCACHE)" "$2/go/go.sum" || true
@@ -1604,7 +1628,7 @@ fStage_Shell(){
 			"${utilityDir}/installer-test.bash" "${utilityDir}/cli-test.bash" \
 			"${utilityDir}/pipeline-test.bash" "${utilityDir}/package.bash" \
 			"${utilityDir}/c-checks.bash" "${utilityDir}/git-hooks/pre-push" \
-			"${utilityDir}/include/safe-rm.bash" "${utilityDir}/box-run.bash" \
+			"${utilityDir}/include/safe-rm.bash" "${utilityDir}/include/mem-cap.bash" "${utilityDir}/box-run.bash" \
 			"${utilityDir}/box-release-test.bash" "${utilityDir}/box-mac-build.bash" \
 			"${utilityDir}/box-freebsd-pkg.bash" \
 			"${utilityDir}/gomod-prune.bash"
