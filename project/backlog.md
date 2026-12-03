@@ -209,8 +209,28 @@ Going forward, new issues in the new template at the bottom of this file, will g
 	- Incorrect behavior: The pipeline runs `docker builder prune` after a run, in `cicd/cicd.bash` and `cicd/utility/pipeline-test.bash`. That prunes docker's default builder, which every project shares, so a run here drops any other project's cache once it's a week unused. common's `Cleanup after a run` rule said to do it.
 	- Expected behavior: The pipeline doesn't prune docker's build cache at all. Docker trims the cache itself on b23, through `builder.gc` in `/etc/docker/daemon.json`. Cache unused for a week goes first, then the rest is cut to 120 GB, or further when the disk is under 10% free, but never below 20 GB. The label cleanup of this project's containers, dangling images and old tags stays.
 		- Do it once b23's `/etc/docker/daemon.json` has the `builder.gc` block. `grep -q '"gc"' /etc/docker/daemon.json` checks. Until then the prune stays.
+	- Origin: c50557e, the docker tidy by label. It was seen again during the toolkit change on branch `kit-std`, and it's already present on `dev`. Confirmed.
+	- Progress log:
+		- 20261202: It's still there on `dev` at 7da1626. `cicd/cicd.bash` runs `docker builder prune -f --filter until=168h`, and `pipeline-test.bash` expects that call. The docker build cache is shared with other projects on the same machine, so one quick-gate run freed about 10.3 GB of their cache. The `builder.gc` block named under Expected behavior is in place now, so the prune can be removed.
 	- Decisions:
 		- Don't move to a buildx builder of the project's own instead. shcl tried that on 2026-11-02. A cold build of a 2 GB image took 299 s against 266 s on the default builder, and the builder kept a second 3 GB copy of the layers for a week. shcl is going back to the default builder. (JC, me)
+	- Estimated effort: Low
+
+- The Test IDs step fails on `dests`, an array name in `cicd/cicd.bash`.
+	- ID: 2026120221333637
+	- Type: Bug
+	- Status: Queued
+	- Priority [Feature|Enhancement] | Severity [Bug]: High
+	- Opened: 20261202-213336
+	- Opened by: JC
+	- Steps to reproduce [Bug]:
+		- Run `python3 cicd/utility/test-ids.py check`. Every `cicd.bash` run does the same at its Test IDs step.
+	- Incorrect behavior [Bug]: It reports 9 problems, all for the word `dests`, such as at L842 and L4747 to L4758. The run stops at that step.
+	- Expected behavior [Bug]: A local array name isn't read as a test ID, and the check passes.
+	- Reproduced [Bug]: Yes, 20261202, on branch `kit-std`. `dev` fails the same way at 7da1626 and at f93eb93.
+	- Actual cause [Bug]: The check flags any 5-symbol word that decodes to a time from the first commit to now. `dests` decodes to 2026-11-03, so the quick gate has failed at this step since about then.
+	- Origin: 0b719fe, which added the arrays. It was found during the toolkit change on branch `kit-std`, and it's already present on `dev`. Confirmed.
+	- Note: The fix is one word. Add `dests` to `WORDS` in `cicd/utility/test-ids.py`, or rename the array.
 	- Estimated effort: Low
 
 - The markdown check reports 6 problems in the backlog on `dev`.
@@ -2387,6 +2407,33 @@ Going forward, new issues in the new template at the bottom of this file, will g
 	- Test case: none. A check of the test machine, not of zuid; the runs above are the result.
 	- Acceptance signoff: Self-closed: the update check and the retest ran.
 	- Closed: 20261004-183600
+
+- The Go checks treat goleak as code that a user of the module builds.
+	- ID: 2026120221333642
+	- Type: Bug
+	- Status: Done
+	- Priority [Feature|Enhancement] | Severity [Bug]: Low
+	- Opened: 20261202-213336
+	- Opened by: JC
+	- Steps to reproduce [Bug]:
+		- In `go/`, run the `go list -deps` line at the top of `fStage_Go_Checks` in `cicd/cicd.bash`.
+	- Incorrect behavior [Bug]: The third-party list has `go.uber.org/goleak` and its `internal/stack` package. The shared kit's `leakcheck` package isn't a test file, so `./...` builds it, and goleak with it. So de54g runs `go vet` on goleak and on goleak's own tests, which pull in testify, go-spew, go-difflib, and yaml.v3. de54j runs staticcheck's bug checks on goleak too, and the CodeQL step builds it as third-party code. With testify missing from the module cache and no network, de54g fails.
+	- Expected behavior [Bug]: The list has only what a user of the module builds, as the comment above it says, so goleak stays out of it.
+	- Reproduced [Bug]: Yes, 20261202. The gate run on branch `kit-std` downloaded those 4 modules at de54g. With `GOPROXY=off` and testify missing from the module cache, `go vet` on the 2 goleak packages fails, but `go vet ./...` passes.
+	- Origin: The toolkit change on branch `kit-std`, which added the shared kit's `leakcheck` package. It isn't on `dev`. Confirmed.
+	- Note: A list built from the packages outside `internal/kit` would fix it.
+	- Estimated effort: Low
+	- Actual fix [Bug]: The list is built from the module's packages outside `internal/kit`, and its comment says so. CodeQL builds and lists the same packages, so it leaves goleak and the kit out too.
+	- Branch: kit-std
+	- Test case: none. The list comes from the live module graph, and de54g and de54j run on it every run. A check of the filter alone would test only the grep.
+	- Verified:
+		- 20261202: The third-party list is the same 2 packages as on `dev` at 7da1626. goleak and `internal/stack` are gone from it.
+		- 20261202: With `GOPROXY=off`, a cold build cache and testify missing from the module cache, `go vet` on the new list passes, and on the old one it fails at goleak's tests. `go vet ./...` passes.
+		- 20261202: CodeQL's build covers the same 16 files as on `dev`. Before the fix it took in the kit and 8 goleak files as well.
+		- 20261202: shellcheck on `cicd.bash` and `codeql.bash`.
+		- Not verified: de54j and the CodeQL step themselves, which run in the image.
+	- Acceptance signoff: Self-closed: the list matches `dev`'s, and de54g passes offline without testify.
+	- Closed: 20261202-214153
 
 - `install.bash` can't remove a folder where `rm` is BusyBox's.
 	- ID: 2026102618305629

@@ -8,7 +8,7 @@ package zuid
 import (
 	"testing"
 
-	"go.uber.org/goleak"
+	"github.com/jim-collier/zuid/go/internal/kit/leakcheck"
 )
 
 // A goroutine still running once every test is done fails the run, whoever
@@ -16,5 +16,5 @@ import (
 //
 // test-id: de54c
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	leakcheck.Main(m) // Kit wraps goleak now.
 }

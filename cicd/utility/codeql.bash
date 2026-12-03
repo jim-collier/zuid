@@ -64,14 +64,18 @@ fGo(){  ## go dir, work dir, sarif, reactor package
 	## A warm build cache compiles nothing, and the extractor only sees compiles.
 	local -x GOCACHE="${work}/gocache" GOFLAGS="-mod=vendor"
 	local -x CODEQL_EXTRACTOR_GO_OPTION_EXTRACT_VENDOR_DIRS=true
+	## What a user of the module builds, as in the Go checks. The kit under internal/kit is only for the tests.
+	local -a pkgs=()
+	mapfile -t pkgs < <(cd "${src}" && go list ./... | grep -vE '/internal/kit(/|$)' || true)
+	if ((${#pkgs[@]} == 0)); then echo "go list found no package to build." >&2; return 1; fi
 	fQuietly "${work}/create.log" codeql database create "${work}/db" --language=go --source-root="${src}" --threads="$(fThreads)" \
-		--command="go build ./..." \
+		--command="go build ${pkgs[*]}" \
 		--command="env GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o ${work}/reactor.wasm ${reactor}" \
 		|| { echo "codeql database create failed." >&2; return 1; }
 	## What the two builds compiled, ours and vendored.
 	local -r listFmt='{{if not .Standard}}{{range .GoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .CgoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{end}}'
 	local -a files=()
-	mapfile -t files < <(cd "${src}" && { go list -deps -f "${listFmt}" ./...; GOOS=wasip1 GOARCH=wasm go list -deps -f "${listFmt}" "${reactor}"; } | sort -u)
+	mapfile -t files < <(cd "${src}" && { go list -deps -f "${listFmt}" "${pkgs[@]}"; GOOS=wasip1 GOARCH=wasm go list -deps -f "${listFmt}" "${reactor}"; } | sort -u)
 	python3 "${here}/codeql-report.py" coverage "${work}/db" "${files[@]}"
 	fAnalyze go "${work}/db" "${sarif}"
 }
